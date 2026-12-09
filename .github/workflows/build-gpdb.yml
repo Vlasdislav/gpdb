@@ -19,13 +19,14 @@ on:
         default: 'all'
         type: string
       build_variant:
-        description: 'Build variant'
+        description: 'Build variant (asan builds and verifies the binaries with AddressSanitizer)'
         required: true
         default: 'default'
         type: choice
         options:
         - default
         - t_dwh
+        - asan
 
 jobs:
 
@@ -44,6 +45,8 @@ jobs:
 
     steps:
       - id: set-matrix
+        env:
+          BUILD_VARIANT: ${{ inputs.build_variant }}
         run: |
           echo "=== Matrix Preparation ==="
           # Build result JSON with defaults applied
@@ -56,6 +59,9 @@ jobs:
               "extra_configure_flags": "--enable-debug-extensions --enable-tap-tests --enable-pl-untrusted-extensions"
             }
           ]}'
+          if [[ "$BUILD_VARIANT" == asan ]]; then
+            RESULT='{"include":[{"name":"asan","extra_configure_flags":"--enable-debug"}]}'
+          fi
           # Output the matrix for GitHub Actions
           echo "Final matrix configuration:"
           echo "$RESULT" | jq .
@@ -73,6 +79,7 @@ jobs:
 
   prepare-test-matrix:
 
+    if: inputs.build_variant != 'asan'
     runs-on: ubuntu-latest
 
     outputs:
@@ -281,6 +288,7 @@ jobs:
     needs: [prepare-build-matrix]
     env:
       JOB_TYPE: build
+      ASAN_OPTIONS: ${{ matrix.name == 'asan' && 'detect_leaks=0' || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     outputs:
@@ -378,7 +386,14 @@ jobs:
           # set env for debian build
           export BUILD_DESTINATION=${SRC_DIR}/debian/build
 
-          if ! su - gpadmin -c "cd ${SRC_DIR} && SRC_DIR=${SRC_DIR} ENABLE_DEBUG=${{ env.ENABLE_DEBUG }} CONFIGURE_EXTRA_OPTS='${{ matrix.extra_configure_flags }}' BUILD_DESTINATION=${BUILD_DESTINATION} ${SRC_DIR}/../gpdb-devops/build_automation/gpdb/scripts/configure-gpdb.sh"; then
+          if [ '${{ matrix.name }}' = asan ]; then
+            # configure propagates supported CFLAGS to the C++ compiler.
+            export CFLAGS='-O1 -fsanitize=address -fno-omit-frame-pointer -fno-optimize-sibling-calls'
+            # Avoid GCC ASan startup failures with PIE on hosts with high mmap entropy.
+            export LDFLAGS='-fsanitize=address -no-pie'
+          fi
+
+          if ! su --whitelist-environment=CFLAGS,LDFLAGS,ASAN_OPTIONS - gpadmin -c "cd ${SRC_DIR} && SRC_DIR=${SRC_DIR} ENABLE_DEBUG=${{ env.ENABLE_DEBUG }} CONFIGURE_EXTRA_OPTS='${{ matrix.extra_configure_flags }}' BUILD_DESTINATION=${BUILD_DESTINATION} ${SRC_DIR}/../gpdb-devops/build_automation/gpdb/scripts/configure-gpdb.sh"; then
             echo "::error::Configure script failed"
             exit 1
           fi
@@ -392,7 +407,7 @@ jobs:
           # set env for debian build
           export BUILD_DESTINATION=${SRC_DIR}/debian/build
           
-          if ! su - gpadmin -c "cd ${SRC_DIR} && SRC_DIR=${SRC_DIR} BUILD_DESTINATION=${BUILD_DESTINATION} ${SRC_DIR}/../gpdb-devops/build_automation/gpdb/scripts/build-gpdb.sh"; then
+          if ! su --whitelist-environment=ASAN_OPTIONS - gpadmin -c "cd ${SRC_DIR} && SRC_DIR=${SRC_DIR} BUILD_DESTINATION=${BUILD_DESTINATION} ${SRC_DIR}/../gpdb-devops/build_automation/gpdb/scripts/build-gpdb.sh"; then
             echo "::error::Build script failed"
             exit 1
           fi
@@ -410,8 +425,9 @@ jobs:
 
       - name: Verify build artifacts
         if: needs.check-skip.outputs.should_skip != 'true'
+        shell: bash
         run: |
-          set -ex pipefail
+          set -ex
 
           export BUILD_DESTINATION=${SRC_DIR}/debian/build
 
@@ -442,6 +458,14 @@ jobs:
               fi
               echo "Binary verified: $binary"
               ls -l "$binary"
+
+              if [ '${{ matrix.name }}' = asan ]; then
+                if ! readelf -d "$binary" | grep -E '\(NEEDED\).*\[libasan\.so\.' ||
+                   ! readelf --dyn-syms --wide "$binary" | grep -F '__asan_report_'; then
+                  echo "::error::AddressSanitizer instrumentation missing: $binary"
+                  exit 1
+                fi
+              fi
             done
 
             # Test binary execution
@@ -459,6 +483,7 @@ jobs:
           } 2>&1 | tee -a build-logs/details/build-verification.log
 
       - name: Run Greenplum debian package build script
+        if: matrix.name != 'asan'
         env:
           GPDB_VERSION: ${{ github.ref_name }}
           BUILD_NUMBER: 1
@@ -535,6 +560,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Debian Packages
+        if: matrix.name != 'asan'
         uses: actions/upload-artifact@v4
         with:
           name: debian-packages-${{ matrix.name }}
@@ -544,7 +570,21 @@ jobs:
             *.changes
             *.tar.xz
 
+      - name: Archive AddressSanitizer build
+        if: matrix.name == 'asan'
+        run: tar -C debian/build -czf greenplum-asan.tar.gz .
+
+      - name: Upload AddressSanitizer build
+        if: matrix.name == 'asan'
+        uses: actions/upload-artifact@v4
+        with:
+          name: greenplum-asan
+          path: greenplum-asan.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
       - name: Upload build logs
+        if: success() || (failure() && matrix.name == 'asan')
         uses: actions/upload-artifact@v4
         with:
           name: build-logs-${{ env.BUILD_TIMESTAMP }}-${{ matrix.name }}
@@ -559,6 +599,7 @@ jobs:
 
   deb-install-test:
     name: Deb install test (${{ matrix.name }})
+    if: inputs.build_variant != 'asan'
     needs: [prepare-build-matrix, build]
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -719,6 +760,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY" || true
 
   resgroup-test:
+    if: inputs.build_variant != 'asan'
     name: isolation2 installcheck-resgroup
     needs: [prepare-build-matrix, build]
     runs-on: ubuntu-latest
@@ -1636,7 +1678,7 @@ jobs:
   report:
     name: Generate Greenplum Build Report
     needs: [build, prepare-test-matrix, test]
-    if: always()
+    if: always() && inputs.build_variant != 'asan'
     runs-on: ubuntu-latest
     steps:
       - name: Generate Final Report
