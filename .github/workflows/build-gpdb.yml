@@ -19,7 +19,7 @@ on:
         default: 'all'
         type: string
       build_variant:
-        description: 'Build variant (asan builds and verifies the binaries with AddressSanitizer)'
+        description: 'Build variant (asan runs the selected tests with AddressSanitizer)'
         required: true
         default: 'default'
         type: choice
@@ -60,7 +60,8 @@ jobs:
             }
           ]}'
           if [[ "$BUILD_VARIANT" == asan ]]; then
-            RESULT='{"include":[{"name":"asan","extra_configure_flags":"--enable-debug"}]}'
+            RESULT=$(jq -c '{include: [.include[] | select(.name == "test") |
+              .name = "asan" | .extra_configure_flags += " --enable-debug"]}' <<< "$RESULT")
           fi
           # Output the matrix for GitHub Actions
           echo "Final matrix configuration:"
@@ -79,7 +80,6 @@ jobs:
 
   prepare-test-matrix:
 
-    if: inputs.build_variant != 'asan'
     runs-on: ubuntu-latest
 
     outputs:
@@ -490,7 +490,6 @@ jobs:
           } 2>&1 | tee -a build-logs/details/build-verification.log
 
       - name: Run Greenplum debian package build script
-        if: matrix.name != 'asan'
         env:
           GPDB_VERSION: ${{ github.ref_name }}
           BUILD_NUMBER: 1
@@ -567,7 +566,6 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Debian Packages
-        if: matrix.name != 'asan'
         uses: actions/upload-artifact@v4
         with:
           name: debian-packages-${{ matrix.name }}
@@ -576,19 +574,6 @@ jobs:
             *.ddeb
             *.changes
             *.tar.xz
-
-      - name: Archive AddressSanitizer build
-        if: matrix.name == 'asan'
-        run: tar -C debian/build -czf greenplum-asan.tar.gz .
-
-      - name: Upload AddressSanitizer build
-        if: matrix.name == 'asan'
-        uses: actions/upload-artifact@v4
-        with:
-          name: greenplum-asan
-          path: greenplum-asan.tar.gz
-          if-no-files-found: error
-          compression-level: 0
 
       - name: Upload build logs
         if: success() || (failure() && matrix.name == 'asan')
@@ -606,7 +591,6 @@ jobs:
 
   deb-install-test:
     name: Deb install test (${{ matrix.name }})
-    if: inputs.build_variant != 'asan'
     needs: [prepare-build-matrix, build]
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -1078,7 +1062,7 @@ jobs:
       - name: Download Greenplum debian build artifacts
         uses: actions/download-artifact@v4
         with:
-          name: debian-packages-test
+          name: debian-packages-${{ inputs.build_variant == 'asan' && 'asan' || 'test' }}
           path: ${{ github.workspace }}/deb_build_artifacts
           merge-multiple: false
 
@@ -1188,6 +1172,34 @@ jobs:
             dpkg-query -L greenplum-db-6
           } 2>&1 | tee -a build-logs/details/deb-installation.log
 
+      - name: Configure AddressSanitizer test environment
+        if: inputs.build_variant == 'asan'
+        shell: bash
+        run: |
+          prefix=/opt/greenplum-db-6
+          reports_dir="$GITHUB_WORKSPACE/build-logs/asan"
+          install -d -o gpadmin -g gpadmin "$reports_dir"
+
+          # The management tools import PyGreSQL, which loads the instrumented libpq.
+          # Link ASan into Python so its runtime is initialized before that import.
+          gcc -no-pie -fsanitize=address $(python2.7-config --cflags) \
+            -x c - -o "$prefix/bin/python" $(python2.7-config --ldflags) <<'EOF'
+          #include <Python.h>
+
+          int
+          main(int argc, char **argv)
+          {
+              return Py_Main(argc, argv);
+          }
+          EOF
+
+          asan_options="detect_leaks=0:log_path=$reports_dir/asan"
+          printf '\nexport ASAN_OPTIONS=%q\n' "$asan_options" >> "$prefix/greenplum_path.sh"
+          # Some segment startup commands run directly over SSH. Set the
+          # options before .bashrc returns for a non-interactive shell.
+          sed -i "1i export ASAN_OPTIONS=$asan_options" /home/gpadmin/.bashrc
+          test "$(su - gpadmin -c 'ssh "$(hostname)" "printenv ASAN_OPTIONS"')" = "$asan_options"
+
       - name: Extract source tarball
         env:
           SRC_TARBALL_FILE: ${{ steps.verify-artifacts.outputs.src_tarball_file }}
@@ -1247,8 +1259,9 @@ jobs:
       - name: Create Greenplum demo cluster
         env:
           SRC_DIR: ${{ github.workspace }}
+        shell: bash
         run: |
-          set -ex pipefail
+          set -ex
 
           {            
             if ! su - gpadmin -c "cd ${SRC_DIR} && NUM_PRIMARY_MIRROR_PAIRS='${{ matrix.num_primary_mirror_pairs }}' SRC_DIR=${SRC_DIR} ${SRC_DIR}/../gpdb-devops/build_automation/gpdb/scripts/create-gpdb-demo-cluster.sh"; then
@@ -1275,7 +1288,10 @@ jobs:
           SRC_DIR: ${{ github.workspace }}
         shell: bash {0}
         run: |
-          set -x pipefail
+          set -x
+          if [ '${{ inputs.build_variant }}' = asan ]; then
+            set -o pipefail
+          fi
 
           # Initialize test status
           overall_status=0
@@ -1642,6 +1658,18 @@ jobs:
             done
           } >> "$GITHUB_STEP_SUMMARY" || true
 
+      - name: Check AddressSanitizer reports
+        if: always() && inputs.build_variant == 'asan'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          reports=(build-logs/asan/asan.*)
+          if (( ${#reports[@]} )); then
+            echo "::error::AddressSanitizer reported memory errors"
+            cat "${reports[@]}"
+            exit 1
+          fi
+
       - name: Upload test logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -1685,7 +1713,7 @@ jobs:
   report:
     name: Generate Greenplum Build Report
     needs: [build, prepare-test-matrix, test]
-    if: always() && inputs.build_variant != 'asan'
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Generate Final Report
@@ -1725,7 +1753,7 @@ jobs:
   ## ======================================================================
 
   upload_debian:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && inputs.build_variant != 'asan'
     runs-on: ubuntu-latest
     name: Upload Debian Package
     needs: [build, deb-install-test]
