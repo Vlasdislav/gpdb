@@ -391,11 +391,18 @@ jobs:
             export CFLAGS='-O1 -fsanitize=address -fno-omit-frame-pointer -fno-optimize-sibling-calls'
             # Avoid GCC ASan startup failures with PIE on hosts with high mmap entropy.
             export LDFLAGS='-fsanitize=address -no-pie'
+            export LDFLAGS_EX='-no-pie'
           fi
 
-          if ! su --whitelist-environment=CFLAGS,LDFLAGS,ASAN_OPTIONS - gpadmin -c "cd ${SRC_DIR} && SRC_DIR=${SRC_DIR} ENABLE_DEBUG=${{ env.ENABLE_DEBUG }} CONFIGURE_EXTRA_OPTS='${{ matrix.extra_configure_flags }}' BUILD_DESTINATION=${BUILD_DESTINATION} ${SRC_DIR}/../gpdb-devops/build_automation/gpdb/scripts/configure-gpdb.sh"; then
+          if ! su --whitelist-environment=CFLAGS,LDFLAGS,LDFLAGS_EX,ASAN_OPTIONS - gpadmin -c "cd ${SRC_DIR} && SRC_DIR=${SRC_DIR} ENABLE_DEBUG=${{ env.ENABLE_DEBUG }} CONFIGURE_EXTRA_OPTS='${{ matrix.extra_configure_flags }}' BUILD_DESTINATION=${BUILD_DESTINATION} ${SRC_DIR}/../gpdb-devops/build_automation/gpdb/scripts/configure-gpdb.sh"; then
             echo "::error::Configure script failed"
             exit 1
+          fi
+
+          if [ '${{ matrix.name }}' = asan ]; then
+            # configure uses LDFLAGS for its probes. During make only
+            # executable link rules should receive -no-pie via LDFLAGS_EX.
+            sed -i '/^LDFLAGS = /s/ -no-pie / /' src/Makefile.global
           fi
 
       - name: Run Greenplum build script
