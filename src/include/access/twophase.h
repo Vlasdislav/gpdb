@@ -106,6 +106,6 @@ extern void TwoPhaseAddPreparedTransaction(
 
 extern void getTwoPhasePreparedTransactionData(prepared_transaction_agg_state **ptas);
 
-extern void SetupCheckpointPreparedTransactionList(prepared_transaction_agg_state *ptas);
+extern void SetupCheckpointPreparedTransactionList(const char *maps, int count);
 
 #endif   /* TWOPHASE_H */

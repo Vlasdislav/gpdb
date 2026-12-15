@@ -6326,7 +6326,8 @@ XLogProcessCheckpointRecord(XLogRecord *rec)
 {
 	CheckpointExtendedRecord ckptExtended;
 
-	UnpackCheckPointRecord(rec, &ckptExtended);
+	if (!UnpackCheckPointRecord(rec, &ckptExtended))
+		elog(PANIC, "invalid checkpoint record length or transaction count");
 
 	if (ckptExtended.dtxCheckpoint)
 	{
@@ -8658,9 +8659,16 @@ ReadCheckpointRecord(XLogReaderState *xlogreader, XLogRecPtr RecPtr,
 	if (report)
 	{
 		CheckpointExtendedRecord ckptExtended;
-		UnpackCheckPointRecord(record, &ckptExtended);
-		if (ckptExtended.ptas)
-			SetupCheckpointPreparedTransactionList(ckptExtended.ptas);
+		if (!UnpackCheckPointRecord(record, &ckptExtended))
+		{
+			ereport(LOG,
+					(errmsg("invalid checkpoint record length or transaction count at %X/%X",
+							(uint32) (RecPtr >> 32), (uint32) RecPtr)));
+			return NULL;
+		}
+		if (ckptExtended.preparedTransactions)
+			SetupCheckpointPreparedTransactionList(ckptExtended.preparedTransactions,
+												   ckptExtended.preparedTransactionCount);
 
 		/*
 		 * Find Xacts that are distributed committed from the checkpoint record and

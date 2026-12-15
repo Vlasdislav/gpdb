@@ -1120,9 +1120,14 @@ fillRelOptions(void *rdopts, Size basesize,
 			if (pg_strcasecmp(options[i].gen->name, elems[j].optname) == 0)
 			{
 				relopt_string *optstring;
-				char	   *itempos = ((char *) rdopts) + elems[j].offset;
+				char	   *itempos;
 				char	   *string_val;
 
+				found = true;
+				if (elems[j].offset == -1)
+					break;
+
+				itempos = ((char *) rdopts) + elems[j].offset;
 				switch (options[i].gen->type)
 				{
 					case RELOPT_TYPE_BOOL:
@@ -1163,7 +1168,6 @@ fillRelOptions(void *rdopts, Size basesize,
 							 options[i].gen->type);
 						break;
 				}
-				found = true;
 				break;
 			}
 		}
@@ -1192,9 +1196,10 @@ default_reloptions(Datum reloptions, bool validate, relopt_kind kind)
 		{SOPT_APPENDONLY, RELOPT_TYPE_BOOL, offsetof(StdRdOptions, appendonly)},
 		{SOPT_BLOCKSIZE, RELOPT_TYPE_INT, offsetof(StdRdOptions, blocksize)},
 		{SOPT_COMPLEVEL, RELOPT_TYPE_INT, offsetof(StdRdOptions, compresslevel)},
-		{SOPT_COMPTYPE, RELOPT_TYPE_STRING, offsetof(StdRdOptions, compresstype)},
+		/* The AO validator stores these strings in its own representation. */
+		{SOPT_COMPTYPE, RELOPT_TYPE_STRING, -1},
+		{SOPT_ORIENTATION, RELOPT_TYPE_STRING, -1},
 		{SOPT_CHECKSUM, RELOPT_TYPE_BOOL, offsetof(StdRdOptions, checksum)},
-		{SOPT_ORIENTATION, RELOPT_TYPE_STRING, offsetof(StdRdOptions, orientation)},
 		{SOPT_OFFLOADED, RELOPT_TYPE_BOOL, offsetof(StdRdOptions, offloaded)},
 
 		{"autovacuum_enabled", RELOPT_TYPE_BOOL,

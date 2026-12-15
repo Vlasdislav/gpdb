@@ -1887,21 +1887,16 @@ StandbyRecoverPreparedTransactions(bool overwriteOK)
  * our local list.
  */
 void
-SetupCheckpointPreparedTransactionList(prepared_transaction_agg_state *ptas)
+SetupCheckpointPreparedTransactionList(const char *maps, int count)
 {
-	prpt_map *m;
-	Assert(ptas != NULL);
+	for (int i = 0; i < count; i++)
+	{
+		prpt_map	entry;
 
-	m  = ptas->maps;
-
-	for (int iPrep = 0; iPrep < ptas->count; iPrep++)
-    {
-		TransactionId xid;
-		XLogRecPtr *tfXLogRecPtr;
-
-		xid          = m[iPrep].xid;
-		tfXLogRecPtr = &(m[iPrep]).xlogrecptr;
-		add_recover_post_checkpoint_prepared_transactions_map_entry(xid, tfXLogRecPtr);
+		/* The WAL record stores this array immediately after the DTX data. */
+		memcpy(&entry, maps + i * sizeof(entry), sizeof(entry));
+		add_recover_post_checkpoint_prepared_transactions_map_entry(entry.xid,
+																  &entry.xlogrecptr);
 	}
 }
 

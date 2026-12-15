@@ -253,7 +253,8 @@ typedef struct CheckpointExtendedRecord
 {
 	struct TMGXACT_CHECKPOINT *dtxCheckpoint;
 	uint32				dtxCheckpointLen;
-	struct prepared_transaction_agg_state  *ptas;
+	const char		   *preparedTransactions;
+	int					preparedTransactionCount;
 } CheckpointExtendedRecord;
 
 /*

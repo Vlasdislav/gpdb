@@ -141,7 +141,7 @@ typedef struct
 {
 	const char *optname;		/* option's name */
 	relopt_type opttype;		/* option's datatype */
-	int			offset;			/* offset of field in result struct */
+	int			offset;			/* field offset, or -1 if filled by the caller */
 } relopt_parse_elt;
 
 

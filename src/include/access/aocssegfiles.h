@@ -110,7 +110,7 @@ aocsfileseginfo_size(int nvp)
 static inline AOCSVPInfoEntry *
 getAOCSVPEntry(AOCSFileSegInfo *psinfo, int vp)
 {
-	if (vp >= psinfo->vpinfo.nEntry)
+	if (vp < 0 || vp >= psinfo->vpinfo.nEntry)
 		elog(ERROR, "Index %d exceed size of vpinfo array size %d",
 			 vp, psinfo->vpinfo.nEntry);
 

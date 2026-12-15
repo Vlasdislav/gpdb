@@ -67,6 +67,56 @@ static AOCSFileSegInfo **GetAllAOCSFileSegInfo_pg_aocsseg_rel(
 									 Snapshot appendOnlyMetaDataSnapshot,
 									 int32 *totalseg);
 
+/* Validate the on-disk array before inspecting any of its entries. */
+static int
+aocs_vpinfo_entries(const AOCSVPInfo *vpinfo)
+{
+	int			payload_size = (int) VARSIZE(vpinfo) - aocs_vpinfo_size(0);
+
+	if (payload_size < 0 ||
+		payload_size % sizeof(AOCSVPInfoEntry) != 0 ||
+		vpinfo->nEntry != payload_size / (int) sizeof(AOCSVPInfoEntry))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("invalid append-only column segment metadata size")));
+
+	return vpinfo->nEntry;
+}
+
+static void
+copy_aocs_vpinfo(AOCSVPInfo *target, struct varlena *value, int relnatts,
+				 bool historical)
+{
+	struct varlena *detoasted = pg_detoast_datum(value);
+	const AOCSVPInfo *source = (const AOCSVPInfo *) detoasted;
+	int			source_entries = aocs_vpinfo_entries(source);
+	int			entries = Min(source_entries, relnatts);
+
+	/*
+	 * ADD COLUMN can expose a shorter array while the rewrite is in
+	 * progress. Older releases could leave extra empty entries after rollback.
+	 * Historical scans can also see aborted tuples with data in those entries.
+	 */
+	if (!historical)
+	{
+		for (int i = entries; i < source_entries; ++i)
+		{
+			if (source->entry[i].eof != 0 ||
+				source->entry[i].eof_uncompressed != 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("unexpected data for append-only column %d", i + 1)));
+		}
+	}
+
+	memcpy(target, source, aocs_vpinfo_size(entries));
+	SET_VARSIZE(target, aocs_vpinfo_size(entries));
+	target->nEntry = entries;
+
+	if (detoasted != value)
+		pfree(detoasted);
+}
+
 AOCSFileSegInfo *
 NewAOCSFileSegInfo(int32 segno, int32 nvp)
 {
@@ -224,15 +274,9 @@ GetAOCSFileSegInfo(Relation prel,
 	seginfo   ->state = DatumGetInt16(d[Anum_pg_aocs_state - 1]);
 
 	Assert(!null[Anum_pg_aocs_vpinfo - 1]);
-	{
-		struct varlena *v = (struct varlena *) DatumGetPointer(d[Anum_pg_aocs_vpinfo - 1]);
-		struct varlena *dv = pg_detoast_datum(v);
-
-		Assert(VARSIZE(dv) <= aocs_vpinfo_size(nvp));
-		memcpy(&seginfo->vpinfo, dv, aocs_vpinfo_size(nvp));
-		if (dv != v)
-			pfree(dv);
-	}
+	copy_aocs_vpinfo(&seginfo->vpinfo,
+					 (struct varlena *) DatumGetPointer(d[Anum_pg_aocs_vpinfo - 1]),
+					 nvp, false);
 
 	pfree(d);
 	pfree(null);
@@ -365,20 +409,9 @@ GetAllAOCSFileSegInfo_pg_aocsseg_rel(int numOfColumns,
 			aocs_seginfo->state = DatumGetInt16(d[Anum_pg_aocs_state - 1]);
 
 		Assert(!null[Anum_pg_aocs_vpinfo - 1]);
-		{
-			struct varlena *v = (struct varlena *) DatumGetPointer(d[Anum_pg_aocs_vpinfo - 1]);
-			struct varlena *dv = pg_detoast_datum(v);
-
-			/*
-			 * VARSIZE(dv) may be less than aocs_vpinfo_size, in case of add
-			 * column, we try to do a ctas from old table to new table.
-			 */
-			Assert(VARSIZE(dv) <= aocs_vpinfo_size(nvp));
-
-			memcpy(&aocs_seginfo->vpinfo, dv, VARSIZE(dv));
-			if (dv != v)
-				pfree(dv);
-		}
+		copy_aocs_vpinfo(&aocs_seginfo->vpinfo,
+						 (struct varlena *) DatumGetPointer(d[Anum_pg_aocs_vpinfo - 1]),
+						 nvp, snapshot == SnapshotAny);
 		++cur_seg;
 	}
 
@@ -787,14 +820,16 @@ UpdateAOCSFileSegInfo(AOCSInsertDesc idesc)
 	struct varlena *v = (struct varlena *) DatumGetPointer(d_tmp);
 	struct varlena *dv = pg_detoast_datum(v);
 
-	Assert(VARSIZE(dv) == aocs_vpinfo_size(nvp));
 	AOCSVPInfo *oldvpinfo = (AOCSVPInfo *) dv;
 
 	/*
 	 * Number of columns fetched from vpinfo should match number of attributes
 	 * for relation.
 	 */
-	Assert(nvp == oldvpinfo->nEntry);
+	if (aocs_vpinfo_entries(oldvpinfo) != nvp)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("unexpected column count in append-only segment metadata")));
 
 	/* Check and update EOF value for each column file. */
 	for (i = 0; i < nvp; ++i)
@@ -960,9 +995,11 @@ AOCSFileSegInfoAddVpe(Relation prel, int32 segno,
 															   d[Anum_pg_aocs_vpinfo - 1]);
 		struct varlena *dv = pg_detoast_datum(v);
 
-		Assert(VARSIZE(dv) == aocs_vpinfo_size(nvp - num_newcols));
 		oldvpinfo = (AOCSVPInfo *) dv;
-		Assert(oldvpinfo->nEntry + num_newcols == nvp);
+		if (aocs_vpinfo_entries(oldvpinfo) != nvp - num_newcols)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("unexpected column count in append-only segment metadata")));
 		/* copy existing columns' eofs to new vpinfo */
 		for (i = 0; i < oldvpinfo->nEntry; ++i)
 		{
@@ -1100,7 +1137,7 @@ aocsvpinfo_decode(PG_FUNCTION_ARGS)
 	int			j = PG_GETARG_INT32(2);
 	int64		result;
 
-	if (i < 0 || i >= vpinfo->nEntry)
+	if (i < 0 || i >= aocs_vpinfo_entries(vpinfo))
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						errmsg("invalid entry for decoding aocsvpinfo")
 						));
@@ -1115,6 +1152,7 @@ aocsvpinfo_decode(PG_FUNCTION_ARGS)
 	else
 		result = vpinfo->entry[i].eof_uncompressed;
 
+	PG_FREE_IF_COPY(vpinfo, 0);
 	PG_RETURN_INT64(result);
 }
 
@@ -1513,7 +1551,7 @@ gp_update_aocol_master_stats_internal(Relation parentrel, Snapshot appendOnlyMet
 {
 	StringInfoData sqlstmt;
 	Relation	aosegrel;
-	bool		connected = false;
+	volatile bool connected = false;
 	int			proc;	/* 32 bit, only holds number of segments */
 	int			ret;
 	int64		total_count = 0;
@@ -1699,7 +1737,7 @@ aocol_compression_ratio_internal(Relation parentrel)
 {
 	StringInfoData sqlstmt;
 	Relation	aosegrel;
-	bool		connected = false;
+	volatile bool connected = false;
 	int			proc;	/* 32 bit, only holds number of segments */
 	int			ret;
 	int64		eof = 0;
@@ -1764,6 +1802,7 @@ aocol_compression_ratio_internal(Relation parentrel)
 			Datum		vpinfoDatum;
 			AOCSVPInfo *vpinfo;
 			int			j;
+			int			nentries;
 
 			for (i = 0; i < proc; i++)
 			{
@@ -1779,13 +1818,15 @@ aocol_compression_ratio_internal(Relation parentrel)
 
 				vpinfo = (AOCSVPInfo *) DatumGetByteaP(vpinfoDatum);
 
-				/* CONSIDER: Better verification of vpinfo. */
+				nentries = aocs_vpinfo_entries(vpinfo);
 				Assert(vpinfo->version == 0);
-				for (j = 0; j < vpinfo->nEntry; j++)
+				for (j = 0; j < nentries; j++)
 				{
 					eof += vpinfo->entry[j].eof;
 					eof_uncompressed += vpinfo->entry[j].eof_uncompressed;
 				}
+				if ((Pointer) vpinfo != DatumGetPointer(vpinfoDatum))
+					pfree(vpinfo);
 			}
 
 			/* guard against division by zero */

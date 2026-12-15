@@ -25,6 +25,7 @@
 #include "executor/tuptable.h"
 #include "executor/instrument.h"            /* Instrumentation */
 #include "executor/execHHashagg.h"
+#include "lib/stringinfo.h"
 #include "storage/buffile.h"
 #include "utils/datum.h"
 #include "utils/memutils.h"
@@ -39,7 +40,6 @@
 #include "cdb/cdbexplain.h"
 #include "cdb/cdbvars.h"
 
-#define BUFFER_INCREMENT_SIZE 1024
 #define HHA_MSG_LVL DEBUG2
 
 
@@ -121,7 +121,8 @@ static int closeSpillFiles(AggState *aggstate, SpillSet *spill_set);
 static int suspendSpillFiles(SpillSet *spill_set);
 static int32 writeHashEntry(AggState *aggstate,
 							BatchFileInfo *file_info,
-							HashAggEntry *entry);
+							HashAggEntry *entry,
+							StringInfo spill_buffer);
 static void *readHashEntry(AggState *aggstate,
 						   BatchFileInfo *file_info,
 						   HashKey *p_hashkey,
@@ -1352,6 +1353,7 @@ spill_hash_table(AggState *aggstate)
 	elog(HHA_MSG_LVL, "Spilling hash table at %ld entries", hashtable->num_entries);
 	SpillSet *spill_set;
 	SpillFile *spill_file;
+	StringInfoData spill_buffer;
 	int bucket_no;
 	int file_no;
 	MemoryContext oldcxt;
@@ -1372,6 +1374,8 @@ spill_hash_table(AggState *aggstate)
 	hashtable->is_spilling = true;
 
 	Assert(hashtable->nbuckets >= spill_set->num_spill_files);
+
+	initStringInfo(&spill_buffer);
 
 	/*
 	 * Write each spill file. Write the last spill file first, since it will
@@ -1422,7 +1426,8 @@ spill_hash_table(AggState *aggstate)
 				{
 					int32 written_bytes;
 					
-					written_bytes = writeHashEntry(aggstate, spill_file->file_info, spill_entry);
+					written_bytes = writeHashEntry(aggstate, spill_file->file_info,
+												   spill_entry, &spill_buffer);
 					spill_file->file_info->ntuples++;
 					spill_file->file_info->total_bytes += written_bytes;
 
@@ -1434,6 +1439,8 @@ spill_hash_table(AggState *aggstate)
 			hashtable->bloom[bucket_no] = 0;
 		}
 	}
+
+	pfree(spill_buffer.data);
 
 	/* Reset the buffer */
 	mpool_reset(hashtable->group_buf);
@@ -1557,9 +1564,9 @@ BufFileWriteOrError(BufFile *buffile, void *data, size_t size)
  */
 static int32
 writeHashEntry(AggState *aggstate, BatchFileInfo *file_info,
-			   HashAggEntry *entry)
+			   HashAggEntry *entry, StringInfo spill_buffer)
 {
-	int32 tuple_agg_size = 0;
+	Size tuple_agg_size;
 	int32 total_size = 0;
 	AggStatePerGroup pergroup;
 	int aggno;
@@ -1577,19 +1584,9 @@ writeHashEntry(AggState *aggstate, BatchFileInfo *file_info,
 	/*
 	 * Store all the data into a buffer then write it at one shot to the file. The
 	 * spill files could be compressed, and we can't go back and update the total size
-	 * once data is written, so better to get all the data and write it.
-	 * aggDataBuffer is a static pointer because we want to initialize it only once
-	 * in TopMemoryContext to avoid the overhead for allocation and freeing for every
-	 * call of this function.
-	 *
-	 * We initially start the buffer with the 1024, and keep incrementing it
-	 * with 1024 whenever the buffer + datum_size exceeds the current buffer size
+	 * once data is written. Reuse the buffer for each entry in this spill.
 	 */
-	static char *aggDataBuffer = NULL;
-	static int aggDataBufferSize = BUFFER_INCREMENT_SIZE;
-	int32 aggDataOffset = 0;
-	if (aggDataBuffer == NULL)
-		aggDataBuffer = MemoryContextAlloc(TopMemoryContext, aggDataBufferSize);
+	resetStringInfo(spill_buffer);
 
 	tuple_agg_size = memtuple_get_size((MemTuple)entry->tuple_and_aggs);
 	pergroup = (AggStatePerGroup) ((char *)entry->tuple_and_aggs + MAXALIGN(tuple_agg_size));
@@ -1601,6 +1598,7 @@ writeHashEntry(AggState *aggstate, BatchFileInfo *file_info,
 		AggStatePerAgg peraggstate = &peragg[aggno];
 		AggStatePerGroup pergroupstate = &pergroup[aggno];
 		char *datum_value = NULL;
+		Size padding;
 
 		/* Skip null transValue */
 		if (pergroupstate->transValueIsNull)
@@ -1645,25 +1643,26 @@ writeHashEntry(AggState *aggstate, BatchFileInfo *file_info,
 			continue;
 		}
 
-		if ((aggDataOffset + MAXALIGN(datum_size)) >= aggDataBufferSize)
-		{
-			aggDataBufferSize += MAXALIGN(datum_size) >= BUFFER_INCREMENT_SIZE ?
-				MAXALIGN(datum_size) + BUFFER_INCREMENT_SIZE : BUFFER_INCREMENT_SIZE;
-			MemoryContext oldAggContext = MemoryContextSwitchTo(TopMemoryContext);
-			aggDataBuffer = repalloc(aggDataBuffer, aggDataBufferSize);
-			MemoryContextSwitchTo(oldAggContext);
-		}
-		Assert((aggDataOffset + MAXALIGN(datum_size)) <= aggDataBufferSize);
-		memcpy((aggDataBuffer + aggDataOffset), datum_value, datum_size);
+		if (!AllocSizeIsValid(datum_size))
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("hash aggregate transition value exceeds maximum size")));
 
-		aggDataOffset += MAXALIGN(datum_size);
+		appendBinaryStringInfo(spill_buffer, datum_value, datum_size);
+		padding = MAXALIGN(datum_size) - datum_size;
+		if (padding > 0)
+			appendBinaryStringInfo(spill_buffer, padding_dummy, padding);
 
 		/* if it had a valid serialization function, then free the value */
 		if  (OidIsValid(peraggstate->serialfn_oid))
 			pfree(datum_value);
 	}
 
-	total_size = MAXALIGN(tuple_agg_size) + aggDataOffset;
+	if (!AllocSizeIsValid(MAXALIGN(tuple_agg_size) + spill_buffer->len))
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("hash aggregate spill entry exceeds maximum size")));
+	total_size = MAXALIGN(tuple_agg_size) + spill_buffer->len;
 	// write
 	BufFileWriteOrError(file_info->wfile, (void *) &entry->hashvalue, sizeof(entry->hashvalue));
 	BufFileWriteOrError(file_info->wfile, (char *) &total_size, sizeof(total_size));
@@ -1675,8 +1674,8 @@ writeHashEntry(AggState *aggstate, BatchFileInfo *file_info,
 		BufFileWriteOrError(file_info->wfile, padding_dummy, MAXALIGN(tuple_agg_size) - tuple_agg_size);
 	}
 	/* Write the transition aggstates */
-	if (aggDataOffset)
-		BufFileWriteOrError(file_info->wfile, aggDataBuffer, aggDataOffset);
+	if (spill_buffer->len > 0)
+		BufFileWriteOrError(file_info->wfile, spill_buffer->data, spill_buffer->len);
 	return (total_size + sizeof(total_size) + sizeof(entry->hashvalue));
 }
 
@@ -1799,6 +1798,11 @@ readHashEntry(AggState *aggstate, BatchFileInfo *file_info,
 				(errcode(ERRCODE_INTERNAL_ERROR),
 				 errmsg("could not read from temporary file: %m")));
 	}
+
+	if (*p_input_size <= 0 || !AllocSizeIsValid((Size) *p_input_size))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("invalid hash aggregate spill entry size: %d", *p_input_size)));
 
 	tuple_and_aggs = BufFileReadFromBuffer(file_info->wfile, *p_input_size);
 	if (tuple_and_aggs == NULL)

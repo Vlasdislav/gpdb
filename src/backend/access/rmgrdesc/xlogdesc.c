@@ -39,50 +39,51 @@ const struct config_enum_entry wal_level_options[] = {
  * This is used also in the redo function, but must be defined here so that it
  * can also be used in xlog_desc.
  */
-void
+bool
 UnpackCheckPointRecord(XLogRecord *record, CheckpointExtendedRecord *ckptExtended)
 {
 	char *current_record_ptr;
-	int remainderLen;
+	Size remainderLen;
+	int count;
 
+	memset(ckptExtended, 0, sizeof(*ckptExtended));
+	if (record->xl_len < sizeof(CheckPoint))
+		return false;
 	if (record->xl_len == sizeof(CheckPoint))
-	{
-		/* Special (for bootstrap, xlog switch, maybe others) */
-		ckptExtended->dtxCheckpoint = NULL;
-		ckptExtended->dtxCheckpointLen = 0;
-		ckptExtended->ptas = NULL;
-		return;
-	}
-
-	/* Normal checkpoint Record */
-	Assert(record->xl_len > sizeof(CheckPoint));
+		return true;			/* No extended data in bootstrap records. */
 
 	current_record_ptr = ((char*)XLogRecGetData(record)) + sizeof(CheckPoint);
 	remainderLen = record->xl_len - sizeof(CheckPoint);
 
 	/* Start of distributed transaction information */
+	if (remainderLen < TMGXACT_CHECKPOINT_BYTES(0))
+		return false;
 	ckptExtended->dtxCheckpoint = (TMGXACT_CHECKPOINT *)current_record_ptr;
-	ckptExtended->dtxCheckpointLen =
-		TMGXACT_CHECKPOINT_BYTES((ckptExtended->dtxCheckpoint)->committedCount);
+	count = ckptExtended->dtxCheckpoint->committedCount;
+	if (count < 0 ||
+		(Size) count > (remainderLen - TMGXACT_CHECKPOINT_BYTES(0)) / sizeof(TMGXACT_LOG))
+		return false;
+	ckptExtended->dtxCheckpointLen = TMGXACT_CHECKPOINT_BYTES(count);
+	remainderLen -= ckptExtended->dtxCheckpointLen;
 
-	/*
-	 * The master prepared transaction aggregate state (ptas) will be skipped
-	 * when gp_before_filespace_setup is ON.
-	 */
-	if (remainderLen > ckptExtended->dtxCheckpointLen)
-	{
-		current_record_ptr = current_record_ptr + ckptExtended->dtxCheckpointLen;
-		remainderLen -= ckptExtended->dtxCheckpointLen;
+	/* Some checkpoints omit the prepared transaction array. */
+	if (remainderLen == 0)
+		return true;
+	if (remainderLen < PREPARED_TRANSACTION_CHECKPOINT_BYTES(0))
+		return false;
 
-		/* Finally, point to prepared transaction information */
-		ckptExtended->ptas = (prepared_transaction_agg_state *) current_record_ptr;
-		Assert(remainderLen == PREPARED_TRANSACTION_CHECKPOINT_BYTES(ckptExtended->ptas->count));
-	}
-	else
-	{
-		Assert(remainderLen == ckptExtended->dtxCheckpointLen);
-		ckptExtended->ptas = NULL;
-	}
+	/* The DTX section need not end on an aligned address. */
+	current_record_ptr += ckptExtended->dtxCheckpointLen;
+	memcpy(&count, current_record_ptr, sizeof(count));
+	if (count < 0 ||
+		(Size) count > (remainderLen - PREPARED_TRANSACTION_CHECKPOINT_BYTES(0)) / sizeof(prpt_map) ||
+		remainderLen != PREPARED_TRANSACTION_CHECKPOINT_BYTES(count))
+		return false;
+
+	ckptExtended->preparedTransactions =
+		current_record_ptr + PREPARED_TRANSACTION_CHECKPOINT_BYTES(0);
+	ckptExtended->preparedTransactionCount = count;
+	return true;
 }
 
 void
@@ -97,6 +98,12 @@ xlog_desc(StringInfo buf, XLogRecord *record)
 		CheckPoint *checkpoint = (CheckPoint *) rec;
 
 		CheckpointExtendedRecord ckptExtended;
+
+		if (!UnpackCheckPointRecord(record, &ckptExtended))
+		{
+			appendStringInfoString(buf, "invalid checkpoint record length or transaction count");
+			return;
+		}
 
 		appendStringInfo(buf, "checkpoint: redo %X/%X; "
 						 "tli %u; prev tli %u; fpw %s; xid %u/%u; oid %u; relfilenode %u; multi %u; offset %u; "
@@ -118,8 +125,6 @@ xlog_desc(StringInfo buf, XLogRecord *record)
 						 checkpoint->oldestActiveXid,
 				 (info == XLOG_CHECKPOINT_SHUTDOWN) ? "shutdown" : "online");
 
-		UnpackCheckPointRecord(record, &ckptExtended);
-
 		if (ckptExtended.dtxCheckpointLen > 0)
 		{
 			appendStringInfo(buf,
@@ -127,10 +132,10 @@ xlog_desc(StringInfo buf, XLogRecord *record)
 							 record->xl_len,
 							 ckptExtended.dtxCheckpoint->committedCount,
 							 ckptExtended.dtxCheckpointLen);
-			if (ckptExtended.ptas != NULL)
+			if (ckptExtended.preparedTransactions != NULL)
 				appendStringInfo(buf,
 								 ", prepared transaction agg state count = %d",
-								 ckptExtended.ptas->count);
+								 ckptExtended.preparedTransactionCount);
 		}
 	}
 	else if (info == XLOG_NOOP)

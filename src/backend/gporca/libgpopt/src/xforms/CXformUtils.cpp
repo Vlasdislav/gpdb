@@ -2506,12 +2506,6 @@ CXformUtils::LookupJoinKeys(CMemoryPool *mp, CExpression *pexpr,
 
 	GPOS_ASSERT(NULL != pgroupScalar->PdrgpexprJoinKeysInner());
 
-	*join_opfamilies = pgroupScalar->JoinOpfamilies();
-	if (NULL != *join_opfamilies)
-	{
-		(*join_opfamilies)->AddRef();
-	}
-
 	// extract used columns by hash join keys
 	CColRefSet *pcrsUsedOuter =
 		CUtils::PcrsExtractColumns(mp, pgroupScalar->PdrgpexprJoinKeysOuter());
@@ -2528,6 +2522,11 @@ CXformUtils::LookupJoinKeys(CMemoryPool *mp, CExpression *pexpr,
 	{
 		CGroupProxy gp(pgroupScalar);
 
+		*join_opfamilies = pgroupScalar->JoinOpfamilies();
+		if (NULL != *join_opfamilies)
+		{
+			(*join_opfamilies)->AddRef();
+		}
 		pgroupScalar->PdrgpexprJoinKeysOuter()->AddRef();
 		pgroupScalar->PdrgpexprJoinKeysInner()->AddRef();
 
