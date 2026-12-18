@@ -3650,11 +3650,13 @@ CUtils::PdrgpcrCopy(CMemoryPool *mp, CColRefArray *colref_array,
 		pdrgpcrNew->Append(new_colref);
 		if (NULL != colref_mapping)
 		{
-#ifdef GPOS_DEBUG
-			BOOL fInserted =
-#endif
-				colref_mapping->Insert(GPOS_NEW(mp) ULONG(colref->Id()),
-									   new_colref);
+			ULONG *colid = GPOS_NEW(mp) ULONG(colref->Id());
+			BOOL fInserted = colref_mapping->Insert(colid, new_colref);
+			if (!fInserted)
+			{
+				// Insert leaves ownership of a duplicate key with the caller.
+				GPOS_DELETE(colid);
+			}
 			GPOS_ASSERT(fInserted);
 		}
 	}
